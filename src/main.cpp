@@ -268,17 +268,43 @@ bool userHasTakenControl = false;                     // Another flag for detect
 #pragma region Servo Control
 
 // Servo Update Rate
-const uint8_t servoUpdateInterval = 20; // Interval (ms) between servo update cycles (applies to motion smoothing)
+const unsigned long servoUpdateInterval = 20U; // Interval (ms) between servo update cycles (applies to motion smoothing)
 
-// Target and Current Head Angles
-int16_t targetServoYaw = 90;    // Target yaw angle for autonomous or preset-driven head motion
-int16_t targetServoPitch = 90;  // Target pitch angle for autonomous or preset-driven head motion
-int16_t currentServoYaw = 90;   // Current interpolated yaw position of the lamp head
-int16_t currentServoPitch = 90; // Current interpolated pitch position of the lamp head
+// // Target and Current Head Angles
+// int16_t targetServoYaw = 90;    // Target yaw angle for autonomous or preset-driven head motion
+// int16_t targetServoPitch = 90;  // Target pitch angle for autonomous or preset-driven head motion
+// int16_t currentServo_Yaw = 90;   // Current interpolated yaw position of the lamp head
+// int16_t currentServoPitch = 90; // Current interpolated pitch position of the lamp head
 
-// Original (pre-animation) Head Angles
-int16_t originalServoYaw = 90;   // Yaw angle at the start of a mood or preset (used for return-to-origin)
-int16_t originalServoPitch = 90; // Pitch angle at the start of a mood or preset (used for return-to-origin)
+// // Original (pre-animation) Head Angles
+// int16_t yaw_axis.defaultPosition = 90;   // Yaw angle at the start of a mood or preset (used for return-to-origin)
+// int16_t originalServoPitch = 90; // Pitch angle at the start of a mood or preset (used for return-to-origin)
+
+// Velocity: 1 deg/20ms update ~= 50deg/s
+// Acceleration: .1 deg/update^2 -> 10 updates to get to 1 deg/update
+const float SERVO_MAX_VELOCITY = 1.5;  // Degrees per update
+const float SERVO_MAX_ACCEL = 0.15;    // Degrees/update/update
+
+const float POSITION_TOLERANCE = 0.5;
+const float VELOCITY_TOLERANCE = 0.2;
+
+struct Axis {
+  float defaultPosition = 90;
+  float target = 90;
+  float position = 90.0;
+  float velocity = 0.0;
+  int16_t position_us = 1500; // Microseconds for servo write
+  void SetPosition(float position_){
+    position = position_;
+    CalcPositionMicroseconds();
+  }
+  void CalcPositionMicroseconds() { 
+    position_us = map((int16_t)position, 0, 180, 544, 2400);
+  }
+};
+
+Axis pitch_axis;
+Axis yaw_axis;
 
 // Interpolation Start Values
 int16_t startYaw = 90;   // Yaw position at the start of an interpolation (used for easing)
@@ -288,9 +314,10 @@ int16_t startPitch = 90; // Pitch position at the start of an interpolation (use
 uint16_t currentHeight = 0; // Current height of the lamp (read from encoder)
 uint16_t targetHeight = 0;  // Target height during autonomous transitions (e.g. excited mode bounce)
 
-// Servo Output Tracking
-int16_t lastServoYawWritten = -1;   // Last written yaw PWM value (used to avoid redundant writes)
-int16_t lastServoPitchWritten = -1; // Last written pitch PWM value (used to avoid redundant writes)
+// This appears useless, disabling
+// // Servo Output Tracking
+// int16_t lastServoYawWritten = -1;   // Last written yaw PWM value (used to avoid redundant writes)
+// int16_t lastServoPitchWritten = -1; // Last written pitch PWM value (used to avoid redundant writes)
 
 // Output Filtering (Smooth Motion)
 float filteredServoYaw = 90;   // Low-pass filtered yaw output to suppress jitter
@@ -343,6 +370,7 @@ uint16_t startHeight = 0;                 // For tracking the starting height of
 uint16_t targetHeightDuringAnimation = 0; // For tracking the target height during an animation
 
 const unsigned long frameInterval = 5;      // Interval (ms) between frame-based movement updates
+// todo: interpolationStartTime and dur can be removed
 unsigned long interpolationStartTime = 0;   // Timestamp when the current interpolation began
 unsigned long interpolationDuration = 1500; // Duration (ms) of the current interpolation
 
@@ -493,6 +521,7 @@ void restoreStartupSnapback();                                                  
 void restoreDefaultSnapback();                                                                                  // Restores default focused mood after snapback
 void applySnapbackLighting();                                                                                   // Applies lighting changes during snapback
 void restoreServoPosition(float duration, InterpolationMode mode);                                              // Restores servo position with interpolation
+void resetPosition();                                                                                           // Resets both axes and interpolation start positions
 void moveServosToTarget();                                                                                      // Moves servos towards target positions
 float applyEasing(float t, InterpolationMode mode);                                                             // Applies easing function based on interpolation mode
 void cancelMoodMotion();                                                                                        // Cancels any ongoing mood-driven motion
@@ -1418,13 +1447,10 @@ void handleSnapbackTriggers(unsigned long now, unsigned long bumpDuration)
 
 void beginSnapback(unsigned long now, int16_t yaw, int16_t pitch, InterpolationMode mode)
 {
-  targetServoYaw = yaw;
-  targetServoPitch = pitch;
-  currentServoYaw = servoYaw.read();
-  currentServoPitch = servoPitch.read();
+  yaw_axis.target = yaw;
+  pitch_axis.target = pitch;
 
-  startYaw = currentServoYaw;
-  startPitch = currentServoPitch;
+  resetPosition();
 
   interpolationDuration = 600.0;
   currentInterpMode = mode;
@@ -1443,84 +1469,168 @@ void motorControl(uint8_t speed, bool direction)
   analogWrite(motorSpeedPin, speed);
 }
 
-void moveServosToTarget()
+void resetPosition()
 {
+  yaw_axis.velocity = 0;
+  pitch_axis.velocity = 0;
+
+  yaw_axis.SetPosition(servoYaw.read());
+  pitch_axis.SetPosition(servoPitch.read());
+
+  startYaw = yaw_axis.position;
+  startPitch = pitch_axis.position;
+}
+
+void calculateServoNextPosition(Axis& axis){
+  float distance = axis.target - axis.position;
+  float remaining = fabs(distance);
+
+  // Check if movement is complete
+  if (remaining <= POSITION_TOLERANCE &&
+      fabs(axis.velocity) <= VELOCITY_TOLERANCE
+  ) {
+    axis.SetPosition(axis.target);
+    axis.velocity = 0;
+    return;
+  }
+
+  // Direction toward target
+  float direction = (distance >= 0) ? 1.0 : -1.0;
+
+  // Calculate distance required to stop
+  float stoppingDistance =
+      (axis.velocity * axis.velocity) / (2.0 * SERVO_MAX_ACCEL);
+
+  // Determine acceleration or deceleration
+  float acceleration;
+  if (remaining <= stoppingDistance) {
+    // Decelerate
+    acceleration = -direction * SERVO_MAX_ACCEL;
+  } else {
+    // Accelerate
+    acceleration = direction * SERVO_MAX_ACCEL;
+  }
+
+  // Update velocity
+  axis.velocity += acceleration;
+
+  // Limit maximum velocity
+  axis.velocity = constrain(axis.velocity, -SERVO_MAX_VELOCITY, SERVO_MAX_VELOCITY);
+
+  // Update position
+  float nextPosition = axis.position + axis.velocity;
+
+  // Prevent overshooting target
+  if ((axis.target - axis.position) *
+      (axis.target - nextPosition) <= 0) {
+
+    axis.SetPosition(axis.target);
+    axis.velocity = 0;
+
+  } else {
+    axis.SetPosition(nextPosition);
+  }
+}
+
+void moveServosToTarget(){
   if ((!presetActive && !moodDrivingServos) || manualControlActive)
-    return;
+  return;
 
-  float dx = targetServoYaw - currentServoYaw;
-  float dy = targetServoPitch - currentServoPitch;
-  float dist = sqrt(dx * dx + dy * dy);
+  calculateServoNextPosition(pitch_axis);
+  calculateServoNextPosition(yaw_axis);
 
-  // Start new interpolation if not already started
-  if (interpolationStartTime == 0)
-  {
-    interpolationStartTime = millis();
-    startYaw = currentServoYaw;
-    startPitch = currentServoPitch;
-  }
+  // Update servo (low res)
+  // servoYaw.write((int16_t)yaw_axis.position);
+  // servoPitch.write((int16_t)pitch_axis.position);
+  servoYaw.writeMicroseconds(yaw_axis.position_us);
+  servoPitch.writeMicroseconds(pitch_axis.position_us);
 
-  float t = (millis() - interpolationStartTime) / (float)interpolationDuration;
-  t = constrain(t, 0.0, 1.0);
-  float easedT = applyEasing(t, currentInterpMode);
-
-  currentServoYaw = startYaw + (targetServoYaw - startYaw) * easedT;
-  currentServoPitch = startPitch + (targetServoPitch - startPitch) * easedT;
-
-  currentServoYaw = constrain(currentServoYaw, Config::servoMinYawConstraint, Config::servoMaxYawConstraint);
-  currentServoPitch = constrain(currentServoPitch, Config::servoMinPitchConstraint, Config::servoMaxPitchConstraint);
-
-  // Apply low-pass filtering
-  filteredServoYaw = 0.7 * filteredServoYaw + 0.3 * currentServoYaw;
-  filteredServoPitch = 0.7 * filteredServoPitch + 0.3 * currentServoPitch;
-
-  filteredServoYaw = constrain(filteredServoYaw, 0.0f, 180.0f);
-  filteredServoPitch = constrain(filteredServoPitch, 0.0f, 180.0f);
-
-  // Convert to PWM
-  int16_t pulseYaw = map((int)filteredServoYaw, 0, 180, 544, 2400);
-  int16_t pulsePitch = map((int)filteredServoPitch, 0, 180, 544, 2400);
-
-  if (pulseYaw != lastServoYawWritten)
-  {
-    servoYaw.writeMicroseconds(pulseYaw);
-    lastServoYawWritten = pulseYaw;
-  }
-
-  if (pulsePitch != lastServoPitchWritten)
-  {
-    servoPitch.writeMicroseconds(pulsePitch);
-    lastServoPitchWritten = pulsePitch;
-  }
-
-  // Snap to final if close enough
-  if (dist < Config::moodSnapThreshold && t > 0.1)
-  {
-    currentServoYaw = targetServoYaw;
-    currentServoPitch = targetServoPitch;
-    startYaw = currentServoYaw;
-    startPitch = currentServoPitch;
-
-    interpolationStartTime = 0;
-
-    servoYaw.write((int)targetServoYaw);
-    servoPitch.write((int)targetServoPitch);
-    lastServoYawWritten = (int)targetServoYaw;
-    lastServoPitchWritten = (int)targetServoPitch;
-
-    presetActive = false;
-    completeServoMotion();
-    return;
-  }
-
-  // Also complete if interpolation finished
-  if (t >= 1.0f)
-  {
+  if (yaw_axis.position == yaw_axis.target && 
+      pitch_axis.position == pitch_axis.target) {
     presetActive = false;
     completeServoMotion();
   }
 }
 
+// void moveServosToTarget()
+// {
+//   if ((!presetActive && !moodDrivingServos) || manualControlActive)
+//     return;
+
+//   float dx = yaw_axis.target - yaw_axis.position;
+//   float dy = pitch_axis.target - pitch_axis.position;
+//   float dist = sqrt(dx * dx + dy * dy);
+
+//   // Start new interpolation if not already started
+//   if (interpolationStartTime == 0)
+//   {
+//     interpolationStartTime = millis();
+//     startYaw = yaw_axis.position;
+//     startPitch = pitch_axis.position;
+//   }
+
+//   float t = (millis() - interpolationStartTime) / (float)interpolationDuration;
+//   t = constrain(t, 0.0, 1.0);
+//   float easedT = applyEasing(t, currentInterpMode);
+
+//   yaw_axis.position = startYaw + (yaw_axis.target - startYaw) * easedT;
+//   pitch_axis.position = startPitch + (pitch_axis.target - startPitch) * easedT;
+
+//   yaw_axis.position = constrain(yaw_axis.position, Config::servoMinYawConstraint, Config::servoMaxYawConstraint);
+//   pitch_axis.position = constrain(pitch_axis.position, Config::servoMinPitchConstraint, Config::servoMaxPitchConstraint);
+
+//   // Apply low-pass filtering
+//   filteredServoYaw = 0.7 * filteredServoYaw + 0.3 * yaw_axis.position;
+//   filteredServoPitch = 0.7 * filteredServoPitch + 0.3 * pitch_axis.position;
+
+//   filteredServoYaw = constrain(filteredServoYaw, 0.0f, 180.0f);
+//   filteredServoPitch = constrain(filteredServoPitch, 0.0f, 180.0f);
+
+//   // Convert to PWM
+//   int16_t pulseYaw = map((int)filteredServoYaw, 0, 180, 544, 2400);
+//   int16_t pulsePitch = map((int)filteredServoPitch, 0, 180, 544, 2400);
+
+//   if (pulseYaw != lastServoYawWritten)
+//   {
+//     servoYaw.writeMicroseconds(pulseYaw);
+//     lastServoYawWritten = pulseYaw;
+//   }
+
+//   if (pulsePitch != lastServoPitchWritten)
+//   {
+//     servoPitch.writeMicroseconds(pulsePitch);
+//     lastServoPitchWritten = pulsePitch;
+//   }
+
+//   // Snap to final if close enough
+//   if (dist < Config::moodSnapThreshold && t > 0.1)
+//   {
+//     yaw_axis.position = yaw_axis.target;
+//     pitch_axis.position = pitch_axis.target;
+//     startYaw = yaw_axis.position;
+//     startPitch = pitch_axis.position;
+
+//     interpolationStartTime = 0;
+
+//     servoYaw.write((int)yaw_axis.target);
+//     servoPitch.write((int)pitch_axis.target);
+//     lastServoYawWritten = (int)yaw_axis.target;
+//     lastServoPitchWritten = (int)pitch_axis.target;
+
+//     presetActive = false;
+//     completeServoMotion();
+//     return;
+//   }
+
+//   // Also complete if interpolation finished
+//   if (t >= 1.0f)
+//   {
+//     presetActive = false;
+//     completeServoMotion();
+//   }
+// }
+
+// todo: is there mixed state logic in this??
 void completeServoMotion()
 {
   if (moodDrivingServos)
@@ -1749,13 +1859,10 @@ void applySnapbackLighting()
 
 void restoreServoPosition(float duration, InterpolationMode mode)
 {
-  targetServoYaw = originalHeadYaw;
-  targetServoPitch = originalHeadPitch;
+  yaw_axis.target = originalHeadYaw;
+  pitch_axis.target = originalHeadPitch;
 
-  currentServoYaw = servoYaw.read();
-  currentServoPitch = servoPitch.read();
-  startYaw = currentServoYaw;
-  startPitch = currentServoPitch;
+  resetPosition();
 
   interpolationDuration = duration;
   currentInterpMode = mode;
@@ -1857,16 +1964,16 @@ void attachColorSelectionHandler()
       // Enter color selection mode
       turnOffAllLights();
 
-      originalServoYaw = servoYaw.read();
-      originalServoPitch = servoPitch.read();
+      yaw_axis.defaultPosition = servoYaw.read();
+      pitch_axis.defaultPosition = servoPitch.read();
 
-      targetServoYaw = Config::menuYaw;
-      targetServoPitch = Config::menuPitch;
+      yaw_axis.target = Config::menuYaw;
+      pitch_axis.target = Config::menuPitch;
 
-      currentServoYaw = servoYaw.read();
-      currentServoPitch = servoPitch.read();
-      startYaw = currentServoYaw;
-      startPitch = currentServoPitch;
+      yaw_axis.SetPosition(servoYaw.read());
+      pitch_axis.SetPosition(servoPitch.read());
+      startYaw = yaw_axis.position;
+      startPitch = pitch_axis.position;
 
       interpolationDuration = 600.0;
       interpolationStartTime = 0;
@@ -1922,13 +2029,13 @@ void attachColorSelectionHandler()
       originalBrightness = getCurrentBrightness();
       originalHue = useColoredLight ? hue : 0;
 
-      targetServoYaw = originalServoYaw;
-      targetServoPitch = originalServoPitch;
+      yaw_axis.target = yaw_axis.defaultPosition;
+      pitch_axis.target = pitch_axis.defaultPosition;
 
-      currentServoYaw = servoYaw.read();
-      currentServoPitch = servoPitch.read();
-      startYaw = currentServoYaw;
-      startPitch = currentServoPitch;
+      yaw_axis.SetPosition(servoYaw.read());
+      pitch_axis.SetPosition(servoPitch.read());
+      startYaw = yaw_axis.position;
+      startPitch = pitch_axis.position;
 
       interpolationDuration = 600.0;
       interpolationStartTime = 0;
@@ -2244,11 +2351,10 @@ void initializePresetState()
 
 void calculatePresetInterpolation(const LampPreset &preset)
 {
-  targetServoYaw = preset.yawPosition;
-  targetServoPitch = preset.pitchPosition;
+  yaw_axis.target = preset.yawPosition;
+  pitch_axis.target = preset.pitchPosition;
 
-  currentServoYaw = servoYaw.read();
-  currentServoPitch = servoPitch.read();
+  resetPosition();
 
   targetHeight = preset.height;
   isMoving = true;
@@ -2257,8 +2363,8 @@ void calculatePresetInterpolation(const LampPreset &preset)
   uint16_t heightDelta = abs((int)targetHeight - (int)currentHeight);
   float estimatedHeightDuration = (heightDelta / 200.0f) * 1000.0f;
 
-  float dx = targetServoYaw - currentServoYaw;
-  float dy = targetServoPitch - currentServoPitch;
+  float dx = yaw_axis.target - yaw_axis.position;
+  float dy = pitch_axis.target - pitch_axis.position;
   float servoDistance = sqrt(dx * dx + dy * dy);
   float estimatedServoDuration = (servoDistance / 80.0f) * 1000.0f;
 
@@ -2439,9 +2545,9 @@ void triggerDistractedWanderIfReady(unsigned long now)
 {
   if (!isWandering && now - lastWanderTime > nextWanderInterval)
   {
-    targetServoYaw = constrain(originalHeadYaw + random(-Config::wanderRange, Config::wanderRange + 1),
+    yaw_axis.target = constrain(originalHeadYaw + random(-Config::wanderRange, Config::wanderRange + 1),
                                Config::servoMinDistractedYawConstraint, Config::servoMaxDistractedYawConstraint);
-    targetServoPitch = constrain(originalHeadPitch + random(-Config::wanderRange, Config::wanderRange + 1),
+    pitch_axis.target = constrain(originalHeadPitch + random(-Config::wanderRange, Config::wanderRange + 1),
                                  Config::servoMinDistractedPitchConstraint, Config::servoMaxDistractedPitchConstraint);
 
     beginInterpolatedWander(now, 3000, 8000, Config::distractedMinInterval, Config::distractedMaxInterval);
@@ -2451,10 +2557,7 @@ void triggerDistractedWanderIfReady(unsigned long now)
 void beginInterpolatedWander(unsigned long now, unsigned long durationMin, unsigned long durationMax,
                              unsigned long intervalMin, unsigned long intervalMax)
 {
-  currentServoYaw = servoYaw.read();
-  currentServoPitch = servoPitch.read();
-  startYaw = currentServoYaw;
-  startPitch = currentServoPitch;
+  resetPosition();
 
   interpolationDuration = random(durationMin, durationMax);
   currentInterpMode = INTERP_EASE_IN_OUT;
@@ -2557,15 +2660,12 @@ void triggerExcitedWanderIfReady(unsigned long now)
   if (!isWandering && now - lastWanderTime > nextWanderInterval)
   {
     clampHeadToExcitedBounds(originalHeadYaw, originalHeadPitch);
-    targetServoYaw = constrain(originalHeadYaw + random(-Config::wanderRange, Config::wanderRange + 1),
+    yaw_axis.target = constrain(originalHeadYaw + random(-Config::wanderRange, Config::wanderRange + 1),
                                Config::excitedMinYaw, Config::excitedMaxYaw);
-    targetServoPitch = constrain(originalHeadPitch + random(-Config::wanderRange, Config::wanderRange + 1),
+    pitch_axis.target = constrain(originalHeadPitch + random(-Config::wanderRange, Config::wanderRange + 1),
                                  Config::excitedMinPitch, Config::excitedMaxPitch);
 
-    currentServoYaw = servoYaw.read();
-    currentServoPitch = servoPitch.read();
-    startYaw = currentServoYaw;
-    startPitch = currentServoPitch;
+    resetPosition();
 
     interpolationDuration = random(Config::excitedInterpolationTimeMin, Config::excitedInterpolationTimeMax);
     currentInterpMode = INTERP_EASE_IN_OUT;
@@ -2698,8 +2798,8 @@ void handleMoodyDelayPhase(unsigned long now)
     moodyStartedInterpToCenter = true;
 
     // Begin slow head move to center
-    targetServoYaw = 90;
-    targetServoPitch = Config::moodyRiseTargetY;
+    yaw_axis.target = 90;
+    pitch_axis.target = Config::moodyRiseTargetY;
     interpolationDuration = Config::moodyInterpTime;
     interpolationStartTime = 0; // Let the servo interpolation loop initialize the start time
     presetActive = true;
@@ -2752,8 +2852,8 @@ void beginMoodyNodCycleIfCentered(unsigned long now)
     moodyLooping = true;
     moodyDescending = true;
 
-    targetServoYaw = 90;
-    targetServoPitch = Config::moodyDroopTargetY;
+    yaw_axis.target = 90;
+    pitch_axis.target = Config::moodyDroopTargetY;
     interpolationDuration = Config::headDescendTime;
     interpolationStartTime = 0;
     presetActive = true;
@@ -2787,8 +2887,8 @@ void handleMoodyNodCycle(unsigned long now)
     moodyPaused = false;
     moodyRising = true;
 
-    targetServoYaw = 90;
-    targetServoPitch = Config::moodyRiseTargetY;
+    yaw_axis.target = 90;
+    pitch_axis.target = Config::moodyRiseTargetY;
     interpolationDuration = Config::headAscendTime;
     interpolationStartTime = 0;
     presetActive = true;
@@ -2807,8 +2907,8 @@ void handleMoodyNodCycle(unsigned long now)
     moodyRising = false;
     moodyDescending = true;
 
-    targetServoYaw = 90;
-    targetServoPitch = Config::moodyDroopTargetY;
+    yaw_axis.target = 90;
+    pitch_axis.target = Config::moodyDroopTargetY;
     interpolationDuration = Config::headDescendTime;
     interpolationStartTime = 0;
     presetActive = true;
@@ -2849,10 +2949,10 @@ void setMoodFocused(bool confirmationBlinkActive)
   lastWanderTime = 0;
   nextWanderInterval = 0;
 
-  targetServoYaw = servoYaw.read();
-  targetServoPitch = servoPitch.read();
-  currentServoYaw = targetServoYaw;
-  currentServoPitch = targetServoPitch;
+  yaw_axis.target = servoYaw.read();
+  pitch_axis.target = servoPitch.read();
+  yaw_axis.SetPosition(yaw_axis.target);
+  pitch_axis.SetPosition(pitch_axis.target);
 
   if (Config::useSmiley && !smileyDisabledAfterUserInput)
   {
@@ -2970,13 +3070,13 @@ void restoreMoodyAfterSnapback(unsigned long now)
   moodyTransitionPhase = 0; // triggers phase 0: current -> blue
 
   // Setup servo movement back to center
-  targetServoYaw = 90;
-  targetServoPitch = Config::moodyRiseTargetY;
+  yaw_axis.target = 90;
+  pitch_axis.target = Config::moodyRiseTargetY;
 
-  currentServoYaw = servoYaw.read();
-  currentServoPitch = servoPitch.read();
-  startYaw = currentServoYaw;
-  startPitch = currentServoPitch;
+  yaw_axis.SetPosition(servoYaw.read());
+  pitch_axis.SetPosition(servoPitch.read());
+  startYaw = yaw_axis.position;
+  startPitch = pitch_axis.position;
 
   interpolationDuration = 8000.0;
   currentInterpMode = INTERP_EASE_IN_OUT;
@@ -3048,20 +3148,17 @@ void beginFocusedStartupWander(unsigned long now)
       clampHeadToDistractedBounds(originalHeadYaw, originalHeadPitch);
     }
 
-    targetServoYaw = constrain(
+    yaw_axis.target = constrain(
         originalHeadYaw + random(-Config::wanderRange, Config::wanderRange + 1),
         Config::servoMinDistractedYawConstraint,
         Config::servoMaxDistractedYawConstraint);
 
-    targetServoPitch = constrain(
+    pitch_axis.target = constrain(
         originalHeadPitch + random(-Config::wanderRange, Config::wanderRange + 1),
         Config::servoMinDistractedPitchConstraint,
         Config::servoMaxDistractedPitchConstraint);
 
-    currentServoYaw = servoYaw.read();
-    currentServoPitch = servoPitch.read();
-    startYaw = currentServoYaw;
-    startPitch = currentServoPitch;
+    resetPosition();
 
     interpolationDuration = random(3000, 8000);
     currentInterpMode = INTERP_EASE_IN_OUT;
@@ -3277,7 +3374,7 @@ void playKeyframeAnimation()
 
 void handleSmileyDuringStartup()
 {
-  if (currentServoPitch < 75 && !eyesSuppressed)
+  if (pitch_axis.position < 75 && !eyesSuppressed)
   {
     eyesSuppressed = true;
     for (uint8_t i = 4; i < 9; i++)
@@ -3286,7 +3383,7 @@ void handleSmileyDuringStartup()
     }
     pixels.show();
   }
-  else if (currentServoPitch >= 75 && eyesSuppressed)
+  else if (pitch_axis.position >= 75 && eyesSuppressed)
   {
     eyesSuppressed = false;
     drawSmileyFace();
@@ -3332,17 +3429,17 @@ void updateCurrentKeyframeAnimation()
 
   if (kf.useBezier)
   {
-    currentServoYaw = interpolateQuadraticBezier(startYaw, kf.controlYaw, kf.yaw, easedT);
-    currentServoPitch = interpolateQuadraticBezier(startPitch, kf.controlPitch, kf.pitch, easedT);
+    yaw_axis.SetPosition(interpolateQuadraticBezier(startYaw, kf.controlYaw, kf.yaw, easedT));
+    pitch_axis.SetPosition(interpolateQuadraticBezier(startPitch, kf.controlPitch, kf.pitch, easedT));
   }
   else
   {
-    currentServoYaw = startYaw + (kf.yaw - startYaw) * easedT;
-    currentServoPitch = startPitch + (kf.pitch - startPitch) * easedT;
+    yaw_axis.SetPosition(startYaw + (kf.yaw - startYaw) * easedT);
+    pitch_axis.SetPosition(startPitch + (kf.pitch - startPitch) * easedT);
   }
 
-  servoYaw.write((int)currentServoYaw);
-  servoPitch.write((int)currentServoPitch);
+  servoYaw.write((int)yaw_axis.position);
+  servoPitch.write((int)pitch_axis.position);
 
   if (t >= 1.0)
   {
@@ -3641,14 +3738,13 @@ void finishStartupWithoutAnimation()
   }
 
   // Move head to preset[0] yaw/pitch using the normal interpolator.
-  currentServoYaw = servoYaw.read();
-  currentServoPitch = servoPitch.read();
+  yaw_axis.SetPosition(servoYaw.read());
+  pitch_axis.SetPosition(servoPitch.read());
+  startYaw = yaw_axis.position;
+  startPitch = pitch_axis.position;
 
-  startYaw = currentServoYaw;
-  startPitch = currentServoPitch;
-
-  targetServoYaw = presets[0].yawPosition;
-  targetServoPitch = presets[0].pitchPosition;
+  yaw_axis.target = presets[0].yawPosition;
+  pitch_axis.target = presets[0].pitchPosition;
 
   interpolationDuration = 1200.0f;
   interpolationStartTime = 0;
@@ -3687,27 +3783,40 @@ void applySmileyLighting()
 void updateFrameBasedMovement(unsigned long now)
 {
   static unsigned long lastFrameTime = 0;
+  static unsigned long lastServoFrameTime = 0;
 
   if (now - lastFrameTime >= frameInterval)
   {
+    lastFrameTime = now;
+    // if (!colorSelectionMode)
+    // {
+    //   controlServos();
+    // }
+    // else
+    // {
+    //   applyBufferedNeopixels();
+    // }
+
+    moveToHeight(targetHeight);
+
+    if (colorSelectionMode)
+    {
+      applyBufferedNeopixels();
+      updateSelectedPixel(getCurrentBrightness());
+    }
+  } // frameInterval loop
+
+  if (now - lastServoFrameTime >= servoUpdateInterval){
+    lastServoFrameTime = now;
+
     if (!colorSelectionMode)
     {
       controlServos();
     }
-    else
-    {
-      applyBufferedNeopixels();
-    }
-
-    moveToHeight(targetHeight);
-    if (colorSelectionMode)
-    {
-      updateSelectedPixel(getCurrentBrightness());
-    }
     moveServosToTarget();
-
-    lastFrameTime = now;
-  }
+  } // servoUpdateInterval loop
+    
+  
 }
 
 void updateKeyframePlayback()
